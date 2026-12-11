@@ -39,9 +39,18 @@ find_release() {
 check_tag() {
   # Prefer the peeled commit if the remote tag is annotated.
   local target
-  target=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk 'END {print $1}')
+  target=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" |
+    awk '$2 ~ /\^\{\}$/ {peeled = $1; next} {plain = $1} END {print (peeled ? peeled : plain)}')
   [[ "$target" == "$commit" || ( "$1" == draft && -z "$target" ) ]] ||
     fail "Remote tag $tag does not point to $commit."
+}
+
+asset_matches() {
+  local checksum
+  checksum=$(sha256sum "$1") || return 1
+  jq -e --arg name "${1##*/}" --arg digest "sha256:${checksum%% *}" \
+    '.assets | any(.name == $name and .state == "uploaded" and .digest == $digest)' \
+    <<< "$release" >/dev/null
 }
 
 release=$(find_release)
@@ -56,9 +65,8 @@ if [[ "$(jq -r '.draft' <<< "$release")" != false ]]; then
     fail "Draft $tag belongs to another release."
 
   for asset in "${assets[@]}"; do
-    name=${asset##*/}
-    if ! jq -e --arg name "$name" '.assets | any(.name == $name)' <<< "$release" >/dev/null; then
-      gh release upload "$tag" "$asset"
+    if ! asset_matches "$asset"; then
+      gh release upload "$tag" "$asset" --clobber
     fi
   done
   release=$(find_release)
@@ -67,10 +75,7 @@ fi
 [[ "$(jq '.assets | length' <<< "$release")" == "${#assets[@]}" ]] ||
   fail "Unexpected number of assets for $tag."
 for asset in "${assets[@]}"; do
-  checksum=$(sha256sum "$asset")
-  jq -e --arg name "${asset##*/}" --arg digest "sha256:${checksum%% *}" \
-    '.assets | any(.name == $name and .state == "uploaded" and .digest == $digest)' \
-    <<< "$release" >/dev/null || fail "Asset $asset does not match the staged file."
+  asset_matches "$asset" || fail "Asset $asset does not match the staged file."
 done
 
 published=false
